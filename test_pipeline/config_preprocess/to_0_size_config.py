@@ -437,6 +437,195 @@ _COUPLED_API_SPECS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# 通用 0-size 契约耦合
+#
+# 逐位置置 0 只改一个 Tensor，二元广播/同形状容器/拼接类算子的其它输入不会同步，
+# 于是大量变体在 InferMeta 就被 Paddle 与 torch 同时拒绝（DEBUG 报告里的
+# “0size 变体不可广播/形状不耦合”）。下面按算子契约生成合法变体：
+#   - 广播族：置 0 一个维后，把其它输入右对齐的同一维同步为 0（原本为 1 的保留）；
+#   - 同形状族：所有输入同一维一起置 0；
+#   - 拼接族：拼接轴单独置 0 合法，非拼接轴必须所有输入一起置 0。
+# 对无法用简单规则安全推导的 API，宁可暂不产出 0-size 变体，也不产出必然非法的配置。
+# ---------------------------------------------------------------------------
+
+_BROADCAST_APIS = {
+    "paddle.Tensor.__add__",
+    "paddle.Tensor.__and__",
+    "paddle.Tensor.__eq__",
+    "paddle.Tensor.__ge__",
+    "paddle.Tensor.__gt__",
+    "paddle.Tensor.__le__",
+    "paddle.Tensor.__lt__",
+    "paddle.Tensor.__mul__",
+    "paddle.Tensor.__ne__",
+    "paddle.Tensor.__or__",
+    "paddle.Tensor.__sub__",
+    "paddle.Tensor.__truediv__",
+    "paddle.Tensor.add_",
+    "paddle.Tensor.multiply_",
+    "paddle.Tensor.subtract_",
+    "paddle.Tensor.masked_fill_",
+    "paddle._C_ops.add",
+    "paddle.lerp",
+    "paddle.logaddexp",
+    "paddle.maximum",
+    "paddle.minimum",
+    "paddle.where",
+    "paddle.nn.functional.binary_cross_entropy_with_logits",
+}
+
+# 原地算子要求输出形状等于 self，置 0 其它输入时必须同步 self 的对应维。
+_INPLACE_BROADCAST_APIS = {
+    "paddle.Tensor.add_",
+    "paddle.Tensor.multiply_",
+    "paddle.Tensor.subtract_",
+    "paddle.Tensor.masked_fill_",
+}
+
+_SAME_SHAPE_APIS = {
+    "paddle.add_n",
+    "paddle.stack",
+}
+
+_CONCAT_APIS = {
+    "paddle.cat",
+    "paddle.concat",
+}
+
+# 这些 API 的 0-size 语义需要 kernel 级契约（索引上界、numel 守恒、通道数、
+# 归约轴非空等），逐位置枚举无法安全推导。暂不生成 0-size 变体，避免制造
+# “两侧都拒绝”的假失败；后续按 kernel 契约逐个补充专用生成器。
+_SKIP_ZERO_SIZE_APIS = {
+    "paddle.Tensor.__getitem__": "整型下标需按切片结果重算，0 长度轴必然越界",
+    "paddle.Tensor.__nonzero__": "只接受单元素 Tensor",
+    "paddle.Tensor.__setitem__": "value/index 需与目标切片形状耦合",
+    "paddle.Tensor.expand": "目标维需与源维相等或源维为 1",
+    "paddle.Tensor.expand_as": "目标张量维需与源维可扩张",
+    "paddle.Tensor.item": "只接受单元素 Tensor",
+    "paddle.Tensor.max": "归约轴为 0 时无定义",
+    "paddle.Tensor.min": "归约轴为 0 时无定义",
+    "paddle.Tensor.reshape": "目标 shape 必须与输入 numel 守恒",
+    "paddle.Tensor.split": "sections 之和必须等于 split 轴长度",
+    "paddle.Tensor.view": "目标 shape 必须与输入 numel 守恒",
+    "paddle._C_ops._run_custom_op": "自定义算子存在未建模的跨输入行数耦合",
+    "paddle._C_ops.fused_linear_param_grad_add": "x/dout/weight/dweight 形状耦合",
+    "paddle._C_ops.conv2d": "输入通道/卷积核尺寸必须 > 0",
+    "paddle._C_ops.layer_norm": "归一化维需与 Scale/Bias 同步",
+    "paddle._C_ops.matmul_grad": "K 维与 out_grad 行数耦合",
+    "paddle._C_ops.swiglu_grad": "dz 与 X 形状及末维减半关系耦合",
+    "paddle.addmm": "matmul K 维耦合",
+    "paddle.baddbmm": "batch 维与 matmul K 维耦合",
+    "paddle.compat.nn.functional.linear": "matmul K 维耦合",
+    "paddle.cumsum": "配置使用 torch 的 dim 关键字，签名非法",
+    "paddle.einsum": "同一 label 的维度必须一致",
+    "paddle.flip": "配置使用 torch 的 dims 关键字，签名非法",
+    "paddle.full": "device 序号可能超出可见卡数",
+    "paddle.gather": "源张量索引轴为 0 时索引域为空",
+    "paddle.gather_nd": "源张量索引轴为 0 时索引域为空",
+    "paddle.incubate.nn.functional.fused_act_dequant": "X 行数与 X_scale 行数耦合",
+    "paddle.index_select": "索引轴为 0 时非空 index 必然越界",
+    "paddle.matmul": "K 维与 batch 维耦合",
+    "paddle.max": "归约轴为 0 时无定义",
+    "paddle.min": "归约轴为 0 时无定义",
+    "paddle.nn.functional.conv1d": "输入通道/卷积核尺寸必须 > 0",
+    "paddle.nn.functional.conv2d": "输入通道/卷积核尺寸必须 > 0",
+    "paddle.nn.functional.embedding": "weight.num_embeddings 必须 > 0",
+    "paddle.nn.functional.interpolate": "通道/长度维不能为 0",
+    "paddle.nn.functional.linear": "matmul K 维耦合",
+    "paddle.nn.functional.rms_norm": "归一化维需与 Scale 同步",
+    "paddle.repeat_interleave": "repeats 与输入轴长度耦合",
+    "paddle.reshape": "目标 shape 必须与输入 numel 守恒",
+    "paddle.scatter": "indices 区间与 updates 首维需耦合",
+    "paddle.split": "sections 之和必须等于 split 轴长度",
+    "paddle.take_along_axis": "index 非 axis 维必须与 input 一致",
+    "paddle.topk": "k 不能超过轴长度",
+    "paddle.Tensor.put_along_axis_": "index/value 各维不能超过 self",
+}
+
+skipped_zero_size_apis = {}
+
+
+def _build_broadcast_variant(api_config, tensor_index, axis):
+    """按广播契约同步置 0：其它输入右对齐的同维若 >1 也置 0。"""
+    work_api_config = copy.deepcopy(api_config)
+    work_tensors = get_tensor_configs(work_api_config)
+    rank = len(work_tensors[tensor_index].shape)
+    must_zero = {tensor_index}
+    if api_config.api_name in _INPLACE_BROADCAST_APIS:
+        must_zero.add(0)
+    for index, tensor in enumerate(work_tensors):
+        aligned_axis = axis - (rank - len(tensor.shape))
+        if aligned_axis < 0:
+            continue
+        if index in must_zero or tensor.shape[aligned_axis] not in (0, 1):
+            tensor.shape[aligned_axis] = 0
+    work_tensors[tensor_index].shape[axis] = 0
+    return str(work_api_config)
+
+
+def _broadcast_variants(api_config):
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 2:
+        return
+    for tensor_index, axis in _selected_positions(tensor_configs, frozenset()):
+        yield _build_broadcast_variant(api_config, tensor_index, axis)
+
+
+def _same_shape_variants(api_config):
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 2:
+        return
+    rank = len(tensor_configs[0].shape)
+    if any(len(tensor.shape) != rank for tensor in tensor_configs):
+        return
+    for axis in range(rank):
+        work_api_config = copy.deepcopy(api_config)
+        for tensor in get_tensor_configs(work_api_config):
+            tensor.shape[axis] = 0
+        yield str(work_api_config)
+
+
+def _concat_variants(api_config):
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 2:
+        return
+    rank = len(tensor_configs[0].shape)
+    if any(len(tensor.shape) != rank for tensor in tensor_configs):
+        return
+    axis = api_config.kwargs.get("axis")
+    if (
+        not isinstance(axis, int)
+        and len(api_config.args) > 1
+        and isinstance(api_config.args[1], int)
+    ):
+        axis = api_config.args[1]
+    if not isinstance(axis, int):
+        axis = 0
+    if not -rank <= axis < rank:
+        return
+    axis %= rank
+    for tensor_index, dim in _selected_positions(tensor_configs, frozenset()):
+        work_api_config = copy.deepcopy(api_config)
+        work_tensors = get_tensor_configs(work_api_config)
+        if dim == axis:
+            # 拼接轴只缩短单个输入是合法配置。
+            work_tensors[tensor_index].shape[dim] = 0
+        else:
+            for tensor in work_tensors:
+                tensor.shape[dim] = 0
+        yield str(work_api_config)
+
+
+_COUPLED_API_SPECS.update(
+    {
+        **dict.fromkeys(_BROADCAST_APIS, _broadcast_variants),
+        **dict.fromkeys(_SAME_SHAPE_APIS, _same_shape_variants),
+        **dict.fromkeys(_CONCAT_APIS, _concat_variants),
+    }
+)
+
+
 def to_0_size_config(api_config):
     # 同一 API/结构最多保留少量重复样本，这是原有稳定性探测协议。
     if api_config.api_name not in apis_map:
@@ -464,6 +653,13 @@ def to_0_size_config(api_config):
             return []
         if shape_len != len(tensor_config.shape):
             shape_equal = False
+
+    # 无安全耦合规则的 API 暂不产出 0-size 变体，避免制造必然非法的配置。
+    if api_config.api_name in _SKIP_ZERO_SIZE_APIS:
+        skipped_zero_size_apis[api_config.api_name] = (
+            skipped_zero_size_apis.get(api_config.api_name, 0) + 1
+        )
+        return
 
     # moe_permute/unpermute 的 token 维与非 Tensor 参数耦合，交由专用生成器；其它 API 不受影响。
     coupled_variants = _COUPLED_API_SPECS.get(api_config.api_name)
@@ -779,6 +975,10 @@ if __name__ == "__main__":
         unique_count = _merge_chunks(chunk_paths, args.output)
 
     print(f"输出: {args.output}，共 {unique_count} 行")
+    if skipped_zero_size_apis:
+        print("[提示] 下列 API 暂不生成 0-size 变体（缺少安全的契约耦合规则）:")
+        for api_name, count in sorted(skipped_zero_size_apis.items()):
+            print(f"  {api_name}: {count} 条（{_SKIP_ZERO_SIZE_APIS.get(api_name, '')}）")
     if folded_apis:
         print(f"超长同质容器折叠为分档取样（阈值 {HOMOGENEOUS_CONTAINER_LIMIT} 元素）:")
         for api_name, count in sorted(folded_apis.items()):

@@ -18,6 +18,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import numpy  # noqa: E402
+from test_pipeline.config_preprocess.to_0_size_config import (  # noqa: E402
+    _BROADCAST_APIS,
+    _CONCAT_APIS,
+    _INPLACE_BROADCAST_APIS,
+    _SAME_SHAPE_APIS,
+    _SKIP_ZERO_SIZE_APIS,
+    get_tensor_configs,
+)
 from tester.api_config.parser import APIConfig  # noqa: E402
 from tester.input_generation.tensor_config import TensorConfig  # noqa: E402
 
@@ -110,7 +119,81 @@ def check_unpermute(api_config):
     return reasons
 
 
-CHECKERS = {PERMUTE: check_permute, UNPERMUTE: check_unpermute}
+def _tensors(api_config):
+    return get_tensor_configs(api_config)
+
+
+def check_broadcast(api_config):
+    """广播族：所有 Tensor 必须可广播；原地算子还要求输出形状等于 self。"""
+    tensors = _tensors(api_config)
+    if len(tensors) < 2:
+        return []
+    shapes = [tuple(tensor.shape) for tensor in tensors]
+    try:
+        broadcast_shape = numpy.broadcast_shapes(*shapes)
+    except ValueError as err:
+        return [f"输入不可广播: {err}"]
+    if (
+        api_config.api_name in _INPLACE_BROADCAST_APIS
+        and tuple(tensors[0].shape) != broadcast_shape
+    ):
+        return [f"原地输出形状 {broadcast_shape} != self {tuple(tensors[0].shape)}"]
+    return []
+
+
+def check_same_shape(api_config):
+    tensors = _tensors(api_config)
+    shapes = {tuple(tensor.shape) for tensor in tensors}
+    if len(shapes) > 1:
+        return [f"同形状族输入形状不一致: {sorted(shapes)}"]
+    return []
+
+
+def _concat_axis(api_config):
+    axis = api_config.kwargs.get("axis")
+    if isinstance(axis, int):
+        return axis
+    if len(api_config.args) > 1 and isinstance(api_config.args[1], int):
+        return api_config.args[1]
+    return 0
+
+
+def check_concat(api_config):
+    tensors = _tensors(api_config)
+    if len(tensors) < 2:
+        return []
+    rank = len(tensors[0].shape)
+    if any(len(tensor.shape) != rank for tensor in tensors):
+        return ["拼接输入 rank 不一致"]
+    axis = _concat_axis(api_config)
+    if not -rank <= axis < rank:
+        return [f"axis {axis} 越界"]
+    axis %= rank
+    reference = list(tensors[0].shape)
+    reference[axis] = None
+    for tensor in tensors[1:]:
+        shape = list(tensor.shape)
+        shape[axis] = None
+        if shape != reference:
+            return [f"非拼接维不一致: {reference} vs {shape}"]
+    return []
+
+
+def check_skip(api_config):
+    """这些 API 当前不应生成 0-size 变体；出现即说明生成器漏了 skip。"""
+    if any(0 in tensor.shape for tensor in _tensors(api_config)):
+        return [_SKIP_ZERO_SIZE_APIS[api_config.api_name]]
+    return []
+
+
+CHECKERS = {
+    PERMUTE: check_permute,
+    UNPERMUTE: check_unpermute,
+    **dict.fromkeys(_BROADCAST_APIS, check_broadcast),
+    **dict.fromkeys(_SAME_SHAPE_APIS, check_same_shape),
+    **dict.fromkeys(_CONCAT_APIS, check_concat),
+    **dict.fromkeys(_SKIP_ZERO_SIZE_APIS, check_skip),
+}
 
 
 def main():
@@ -121,9 +204,9 @@ def main():
     )
     args = parser.parse_args()
 
-    total = {PERMUTE: 0, UNPERMUTE: 0}
-    violations = {PERMUTE: 0, UNPERMUTE: 0}
-    samples = {PERMUTE: [], UNPERMUTE: []}
+    total = dict.fromkeys(CHECKERS, 0)
+    violations = dict.fromkeys(CHECKERS, 0)
+    samples = {api_name: [] for api_name in CHECKERS}
 
     for input_file in args.inputs:
         with open(input_file, encoding="utf-8") as config_file:
@@ -147,7 +230,9 @@ def main():
                     break
 
     exit_code = 0
-    for api_name in (PERMUTE, UNPERMUTE):
+    for api_name in CHECKERS:
+        if total[api_name] == 0:
+            continue
         print(f"=== {api_name} ===")
         print(f"  总数: {total[api_name]}，违规: {violations[api_name]}")
         for reasons, line in samples[api_name]:
