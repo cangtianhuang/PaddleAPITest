@@ -42,6 +42,16 @@ class ZeroSizeCouplingTest(unittest.TestCase):
             shapes = {tuple(t.shape) for t in get_tensor_configs(APIConfig(item))}
             self.assertEqual(len(shapes), 1, item)
 
+    def test_bce_requires_same_shape(self):
+        out = variants(
+            "paddle.nn.functional.binary_cross_entropy_with_logits("
+            'Tensor([1, 4, 7],"float32"), Tensor([1, 4, 7],"float32"), reduction="none", )'
+        )
+        self.assertTrue(out)
+        for item in out:
+            shapes = {tuple(t.shape) for t in get_tensor_configs(APIConfig(item))}
+            self.assertEqual(len(shapes), 1, item)
+
     def test_concat_non_axis_dims_are_coupled(self):
         out = variants(
             'paddle.concat(list[Tensor([4, 8],"float32"), Tensor([4, 8],"float32")], axis=0, )'

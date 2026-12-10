@@ -472,7 +472,6 @@ _BROADCAST_APIS = {
     "paddle.maximum",
     "paddle.minimum",
     "paddle.where",
-    "paddle.nn.functional.binary_cross_entropy_with_logits",
 }
 
 # 原地算子要求输出形状等于 self，置 0 其它输入时必须同步 self 的对应维。
@@ -485,6 +484,8 @@ _INPLACE_BROADCAST_APIS = {
 
 _SAME_SHAPE_APIS = {
     "paddle.add_n",
+    # BCE 要求 X 与 Label 除最后一维外形状完全一致，不能按广播保留 1 维。
+    "paddle.nn.functional.binary_cross_entropy_with_logits",
     "paddle.stack",
 }
 
