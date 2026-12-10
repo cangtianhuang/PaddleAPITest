@@ -159,20 +159,10 @@ class APIConfig:
         self.args.append(arg)
 
     def append_kwargs(self, name, arg):
-        if (
-            self.api_name in ("paddle.empty", "paddle.zeros", "paddle.full")
-            and name == "device"
-            and isinstance(arg, str)
-        ):
-            # worker 通常只暴露一张逻辑卡，显式 cuda:N 需按可见卡数折算。
-            match = re.fullmatch(r"cuda:\d+", arg)
-            if match:
-                device_id = int(arg.rsplit(":", 1)[1])
-                gpu_count = paddle.device.cuda.device_count()
-                # CUDA_VISIBLE_DEVICES 提供逻辑卡编号，映射必须基于可见卡数量。
-                if gpu_count > 0:
-                    device_id %= gpu_count
-                arg = f"cuda:{device_id}"
+        if name == "device" and isinstance(arg, str) and re.fullmatch(r"cuda:\d+", arg):
+            # 配置里的物理卡号不参与算子语义；worker 只应使用自己的逻辑 0 卡，
+            # 否则 trace 回放的 cuda:N 在可见卡数不足时会直接 InvalidArgument。
+            arg = "cuda:0"
         # 别名只在目标 API 生效，避免把其他算子的 dim 误改成 axis。
         aliases = self._KWARG_ALIASES.get(self.api_name, {})
         alias = aliases.get(name)
@@ -401,14 +391,9 @@ class APIConfig:
         if place_str == "cpu":
             return paddle.CPUPlace(), end_offset
         elif place_str.startswith("gpu"):
-            if ":" in place_str:
-                device_id = int(place_str.split(":")[1])
-            else:
-                device_id = 0
-            gpu_count = paddle.device.cuda.device_count()
-            if gpu_count > 0:
-                device_id = device_id % gpu_count
-            return paddle.CUDAPlace(device_id), end_offset
+            # 与 device="cuda:N" 同理：Place(gpu:N) 统一落到逻辑 0 卡，
+            # 避免 trace 回放时物理卡号超过 worker 的可见范围。
+            return paddle.CUDAPlace(0), end_offset
         else:
             return paddle.CPUPlace(), end_offset
 

@@ -5807,20 +5807,39 @@ class TensorToRule(BaseRule):
     PADDLE_APIS = ("paddle.Tensor.to",)
 
     def apply(self, paddle_api: str) -> ConvertResult:
-        # Paddle 使用 gpu/cpu 设备名，Torch 需要 cuda/cpu；其余参数保持原始顺序。
+        # Paddle 使用 gpu/cpu 设备名与 Place 句柄，Torch 只接受 cuda/cpu 或 torch.device。
         core = """
+import paddle as _paddle
+
+
+def _to_torch_device(_device):
+    # Place 是 Paddle 运行时句柄，Torch 侧必须显式转成 torch.device。
+    if isinstance(_device, _paddle.base.libpaddle.Place):
+        if isinstance(_device, _paddle.CUDAPlace):
+            # 配置中的物理卡号不参与算子语义，统一落到当前 worker 的逻辑 0 卡。
+            return torch.device("cuda:0")
+        return torch.device("cpu")
+    if isinstance(_device, str):
+        if _device == "gpu":
+            return "cuda"
+        if _device.startswith("cuda:"):
+            # 同 Place(gpu:N)：避免 trace 回放的卡号超过可见设备范围。
+            return "cuda:0"
+    return _device
+
+
 to_args = list(args)
 to_kwargs = dict(kwargs)
-if to_args and isinstance(to_args[0], str) and to_args[0] == "gpu":
-    to_args[0] = "cuda"
-elif to_args and isinstance(to_args[0], str) and to_args[0] in {
+if to_args:
+    to_args[0] = _to_torch_device(to_args[0])
+if "device" in to_kwargs:
+    to_kwargs["device"] = _to_torch_device(to_kwargs["device"])
+if to_args and isinstance(to_args[0], str) and to_args[0] in {
     "bool", "float16", "float32", "float64", "bfloat16",
     "int8", "int16", "int32", "int64", "uint8", "complex64", "complex128",
 }:
     # Paddle 的字符串 dtype 不能直接交给 Torch，否则会被解释成设备名。
     to_args[0] = getattr(torch, to_args[0])
-if isinstance(to_kwargs.get("device"), str) and to_kwargs["device"] == "gpu":
-    to_kwargs["device"] = "cuda"
 if to_args or to_kwargs:
     result = x.to(*to_args, **to_kwargs)
 else:
