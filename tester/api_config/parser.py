@@ -160,7 +160,7 @@ class APIConfig:
 
     def append_kwargs(self, name, arg):
         if (
-            self.api_name in ("paddle.empty", "paddle.zeros")
+            self.api_name in ("paddle.empty", "paddle.zeros", "paddle.full")
             and name == "device"
             and isinstance(arg, str)
         ):

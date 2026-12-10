@@ -162,6 +162,51 @@ INPUT_MANUAL_PARAMETER_NAMES = {
     "paddle._C_ops.uniform": ("shape", "dtype", "min", "max", "seed", "place"),
 }
 
+# Paddle 的 alias 装饰器会被 inspect.signature 展开，绑定层看不到 aliases。
+# 这里显式补一份 pybind 侧别名表；纯 Python 装饰器（cumsum/mean/prod/var 等）
+# 直接从 wrapper 的 closure 读取 alias 列表，不再逐 API 手工维护。
+INPUT_PYBIND_KWARG_ALIASES = {
+    "paddle.sum": {"dim": "axis"},
+    "paddle.Tensor.sum": {"dim": "axis"},
+    "paddle.flip": {"dims": "axis"},
+    "paddle.Tensor.flip": {"dims": "axis"},
+}
+
+
+def _closure_kwarg_aliases(api):
+    """从 @param_one_alias/@param_two_alias 的 closure 提取 alias -> canonical。"""
+    aliases = {}
+    for cell in getattr(api, "__closure__", ()) or ():
+        try:
+            value = cell.cell_contents
+        except ValueError:
+            continue
+        if (
+            isinstance(value, list)
+            and len(value) == 2
+            and all(isinstance(item, str) for item in value)
+            and value[0] != value[1]
+        ):
+            canonical, alias = value
+            aliases[alias] = canonical
+    return aliases
+
+
+def normalize_input_kwarg_aliases(api_name, api, kwargs):
+    """把 torch/Paddle alias 归一化为 inspect.signature 认识的规范参数名。"""
+    aliases = dict(INPUT_PYBIND_KWARG_ALIASES.get(api_name, {}))
+    aliases.update(_closure_kwarg_aliases(api))
+    if not aliases:
+        return kwargs
+    normalized = collections.OrderedDict()
+    for key, value in kwargs.items():
+        canonical = aliases.get(key, key)
+        if canonical in normalized:
+            raise TypeError(f"{api_name} received both {key!r} and alias {canonical!r}")
+        normalized[canonical] = value
+    return normalized
+
+
 # 执行侧展开默认值，输入生成侧保留缺省参数以便后续准确分类。
 INPUT_MANUAL_PARAMETER_DEFAULTS = {
     # 默认值仅在 apply_defaults=True 的执行调用中展开。
@@ -330,6 +375,9 @@ def bind_input_parameters(
     apply_defaults=False,
 ):
     # 所有调用路径都返回同一结果对象，调用方只消费 source 与 arguments。
+    if api is None:
+        api = resolve_input_api(api_name)
+    kwargs = normalize_input_kwarg_aliases(api_name, api, kwargs)
     if api_name in INPUT_MANUAL_PARAMETER_NAMES:
         parameter_names = INPUT_MANUAL_PARAMETER_NAMES[api_name]
         arguments = _bind_manual_input_arguments(
