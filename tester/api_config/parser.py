@@ -32,7 +32,14 @@ def _strip_trailing_comment(config):
 
 class APIConfig:
     # 兼容历史配置别名，统一交给 Paddle 原生参数名执行。
-    _KWARG_ALIASES = {"paddle.Tensor.sum": {"dim": "axis"}}
+    # 语料来自 torch 侧时会出现 torch 风格关键字，统一在解析阶段改成 Paddle 参数名。
+    # sum/flip/cumsum 已由 parameter_binding 的 alias 表统一处理，这里只补容器算子。
+    _KWARG_ALIASES = {
+        "paddle.Tensor.sum": {"dim": "axis"},
+        "paddle.cat": {"dim": "axis"},
+        "paddle.concat": {"dim": "axis"},
+        "paddle.stack": {"dim": "axis"},
+    }
 
     @staticmethod
     def _memoize_paddle_places(value, memo, visited):

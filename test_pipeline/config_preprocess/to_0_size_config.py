@@ -287,12 +287,18 @@ def _replace_shape_spans(config, spans, replacements):
     return "".join(chunks)
 
 
-def _object_variants(api_config, collapsed):
-    """字符串定位失败时的兼容路径；同一配置只深拷贝一次。"""
+def _object_variants(api_config, collapsed, excluded=frozenset()):
+    """字符串定位失败时的兼容路径；0-D 标量不参与置 0。"""
     # 仅定位失败时使用对象回退，且整个配置生命周期只复制一次。
     work_api_config = copy.deepcopy(api_config)
     work_tensors = get_tensor_configs(work_api_config)
-    for tensor_index, axis in _selected_positions(work_tensors, collapsed):
+    skipped = collapsed | excluded
+    eligible = [
+        (index, tensor) for index, tensor in enumerate(work_tensors) if index not in skipped
+    ]
+    if not eligible:
+        return
+    for tensor_index, axis in _selected_positions(work_tensors, skipped):
         tensor = work_tensors[tensor_index]
         old_value = tensor.shape[axis]
         tensor.shape[axis] = 0
@@ -300,36 +306,125 @@ def _object_variants(api_config, collapsed):
             yield str(work_api_config)
         finally:
             tensor.shape[axis] = old_value
-    if all(len(tensor.shape) == len(work_tensors[0].shape) for tensor in work_tensors):
-        for axis in range(len(work_tensors[0].shape)):
-            old_values = [tensor.shape[axis] for tensor in work_tensors]
+    eligible_tensors = [tensor for _index, tensor in eligible]
+    same_rank = all(
+        len(tensor.shape) == len(eligible_tensors[0].shape) for tensor in eligible_tensors
+    )
+    if same_rank:
+        for axis in range(len(eligible_tensors[0].shape)):
+            old_values = [tensor.shape[axis] for tensor in eligible_tensors]
             try:
-                for tensor in work_tensors:
+                for tensor in eligible_tensors:
                     tensor.shape[axis] = 0
                 yield str(work_api_config)
             finally:
-                for tensor, old_value in zip(work_tensors, old_values, strict=True):
+                for tensor, old_value in zip(eligible_tensors, old_values, strict=True):
                     tensor.shape[axis] = old_value
 
+    # 单输入或严格同形状时，整体置 0 / 只留末维仍满足跨输入契约，补足空 tensor 覆盖。
+    shape_equal_here = all(
+        tuple(tensor.shape) == tuple(eligible_tensors[0].shape) for tensor in eligible_tensors
+    )
+    if len(eligible_tensors) == 1 or shape_equal_here:
+        old_shapes = [list(tensor.shape) for tensor in eligible_tensors]
+        try:
+            for tensor in eligible_tensors:
+                tensor.shape[:] = [0] * len(tensor.shape)
+            yield str(work_api_config)
+        finally:
+            for tensor, old_shape in zip(eligible_tensors, old_shapes, strict=True):
+                tensor.shape[:] = old_shape
+        if all(len(tensor.shape) >= 2 for tensor in eligible_tensors):
+            try:
+                for tensor in eligible_tensors:
+                    for axis in range(len(tensor.shape) - 1):
+                        tensor.shape[axis] = 0
+                yield str(work_api_config)
+            finally:
+                for tensor, old_shape in zip(eligible_tensors, old_shapes, strict=True):
+                    tensor.shape[:] = old_shape
+        # rank>=3 时补“只保留某一维”的多轴空组合，覆盖 [N,0,0]/[0,N,0] 等路径。
+        rank = len(eligible_tensors[0].shape)
+        if same_rank and rank >= 3:
+            for keep_axis in range(rank - 1):
+                try:
+                    for tensor, original in zip(eligible_tensors, old_shapes, strict=True):
+                        tensor.shape[:] = [
+                            original[keep_axis] if dim == keep_axis else 0
+                            for dim in range(len(tensor.shape))
+                        ]
+                    yield str(work_api_config)
+                finally:
+                    for tensor, old_shape in zip(eligible_tensors, old_shapes, strict=True):
+                        tensor.shape[:] = old_shape
 
-def _position_variants(api_config, tensor_configs, canonical_config, spans, shape_equal, collapsed):
+
+def _position_variants(
+    api_config,
+    tensor_configs,
+    canonical_config,
+    spans,
+    shape_equal,
+    collapsed,
+    excluded=frozenset(),
+):
     """按位置生成样本，共用字符串快速路径和对象回退路径的覆盖规则。"""
     if len(spans) != len(tensor_configs):
-        yield from _object_variants(api_config, collapsed)
+        yield from _object_variants(api_config, collapsed, excluded)
         return
 
-    for tensor_index, axis in _selected_positions(tensor_configs, collapsed):
+    # skipped 同时包含容器折叠下标与 0-D 标量下标，只对剩余 Tensor 生成。
+    skipped = collapsed | excluded
+    eligible = [
+        (index, tensor) for index, tensor in enumerate(tensor_configs) if index not in skipped
+    ]
+    if not eligible:
+        return
+    for tensor_index, axis in _selected_positions(tensor_configs, skipped):
         shape = list(tensor_configs[tensor_index].shape)
         shape[axis] = 0
         yield _replace_shape_spans(canonical_config, spans, {tensor_index: shape})
 
-    if shape_equal:
-        for axis in range(len(tensor_configs[0].shape)):
+    eligible_tensors = [tensor for _index, tensor in eligible]
+    if shape_equal and len(eligible_tensors) >= 2:
+        for axis in range(len(eligible_tensors[0].shape)):
             replacements = {
                 index: [*tensor.shape[:axis], 0, *tensor.shape[axis + 1 :]]
-                for index, tensor in enumerate(tensor_configs)
+                for index, tensor in eligible
             }
             yield _replace_shape_spans(canonical_config, spans, replacements)
+
+    # 单输入或严格同形状时，整体置 0 / 只留末维不会破坏跨输入形状契约。
+    if len(eligible_tensors) == 1 or shape_equal:
+        yield _replace_shape_spans(
+            canonical_config,
+            spans,
+            {index: [0] * len(tensor.shape) for index, tensor in eligible},
+        )
+        if all(len(tensor.shape) >= 2 for tensor in eligible_tensors):
+            yield _replace_shape_spans(
+                canonical_config,
+                spans,
+                {
+                    index: [0] * (len(tensor.shape) - 1) + [tensor.shape[-1]]
+                    for index, tensor in eligible
+                },
+            )
+        # rank>=3 时补“只保留某一维”的多轴空组合，覆盖 [N,0,0]/[0,N,0] 等路径。
+        rank = len(eligible_tensors[0].shape)
+        if all(len(tensor.shape) == rank for tensor in eligible_tensors) and rank >= 3:
+            for keep_axis in range(rank - 1):
+                yield _replace_shape_spans(
+                    canonical_config,
+                    spans,
+                    {
+                        index: [
+                            tensor.shape[keep_axis] if dim == keep_axis else 0
+                            for dim in range(len(tensor.shape))
+                        ]
+                        for index, tensor in eligible
+                    },
+                )
 
 
 # moe_permute/moe_unpermute 的 token 维与非 Tensor 参数强耦合：permute 的 tokens_per_expert
@@ -440,15 +535,27 @@ _COUPLED_API_SPECS = {
 # ---------------------------------------------------------------------------
 # 通用 0-size 契约耦合
 #
-# 逐位置置 0 只改一个 Tensor，二元广播/同形状容器/拼接类算子的其它输入不会同步，
-# 于是大量变体在 InferMeta 就被 Paddle 与 torch 同时拒绝（DEBUG 报告里的
-# “0size 变体不可广播/形状不耦合”）。下面按算子契约生成合法变体：
-#   - 广播族：置 0 一个维后，把其它输入右对齐的同一维同步为 0（原本为 1 的保留）；
-#   - 同形状族：所有输入同一维一起置 0；
-#   - 拼接族：拼接轴单独置 0 合法，非拼接轴必须所有输入一起置 0。
-# 对无法用简单规则安全推导的 API，宁可暂不产出 0-size 变体，也不产出必然非法的配置。
+# 历史 debugB（多个 1M 模型）里 0size 变体的绝大多数 config_input 都来自
+# “逐位置只置 0 一个 Tensor、其它耦合输入不同步”。下面按算子契约生成合法变体，
+# 同时尽量保留多样的置 0 位置（batch / 序列 / 特征 / 合同维），因为 0size 的目的
+# 是探测 kernel 对空输入是否鲁棒，覆盖越全越好：
+#   - 广播族：置 0 后把其它输入右对齐的同维同步为 0（原本为 1 的保留）；
+#   - 同形状族：所有输入同一维一起置 0，并补“整体置 0 / 只留末维”两种空 tensor；
+#   - 拼接族：拼接轴可单独置 0，非拼接轴必须所有输入一起置 0；
+#   - matmul / linear / addmm / baddbmm / matmul_grad：只在 K/batch 同步、或只缩 M/N
+#     的方向上置 0（M/N 单边置 0 合法，K 必须双侧同步）；
+#   - reshape / view：输入 numel 与目标 shape 同时归零（保留 -1 或把目标维置 0）；
+#   - split：非 split 轴直接置 0；split 轴置 0 时 sections 同步全 0（int 段天然整除 0）；
+#   - gather / index_select / gather_nd / take_along_axis：清空 index（或同步非索引轴），
+#     不把被索引轴清零，避免索引域为空；
+#   - conv / norm / interpolate：只清 batch 与前导维，不动通道/卷积核/归一化维；
+#   - embedding：清空 ids，不动 weight.num_embeddings；
+#   - topk / expand / expand_as / reduction：只清合法维；
+#   - 真正无法安全推导或语料本身签名非法的 API 才 skip。
+# 命中不了上述契约的 API 仍走原来的逐位置枚举，行为保持兼容。
 # ---------------------------------------------------------------------------
 
+# 广播族：二元 elementwise，以及 a/b 同形状但 weight/mask 可广播的 lerp/where 等。
 _BROADCAST_APIS = {
     "paddle.Tensor.__add__",
     "paddle.Tensor.__and__",
@@ -462,10 +569,20 @@ _BROADCAST_APIS = {
     "paddle.Tensor.__or__",
     "paddle.Tensor.__sub__",
     "paddle.Tensor.__truediv__",
+    "paddle.Tensor.add",
+    "paddle.Tensor.subtract",
+    "paddle.Tensor.multiply",
+    "paddle.Tensor.divide",
+    "paddle.Tensor.masked_fill",
     "paddle.Tensor.add_",
     "paddle.Tensor.multiply_",
     "paddle.Tensor.subtract_",
+    "paddle.Tensor.divide_",
     "paddle.Tensor.masked_fill_",
+    "paddle.add",
+    "paddle.subtract",
+    "paddle.multiply",
+    "paddle.divide",
     "paddle._C_ops.add",
     "paddle.lerp",
     "paddle.logaddexp",
@@ -479,9 +596,11 @@ _INPLACE_BROADCAST_APIS = {
     "paddle.Tensor.add_",
     "paddle.Tensor.multiply_",
     "paddle.Tensor.subtract_",
+    "paddle.Tensor.divide_",
     "paddle.Tensor.masked_fill_",
 }
 
+# 所有输入必须同形状的容器算子。
 _SAME_SHAPE_APIS = {
     "paddle.add_n",
     # BCE 要求 X 与 Label 除最后一维外形状完全一致，不能按广播保留 1 维。
@@ -489,62 +608,184 @@ _SAME_SHAPE_APIS = {
     "paddle.stack",
 }
 
+# 拼接族：只有拼接轴可以单边缩短，非拼接轴必须所有输入一致。
 _CONCAT_APIS = {
     "paddle.cat",
     "paddle.concat",
 }
 
-# 这些 API 的 0-size 语义需要 kernel 级契约（索引上界、numel 守恒、通道数、
-# 归约轴非空等），逐位置枚举无法安全推导。暂不生成 0-size 变体，避免制造
-# “两侧都拒绝”的假失败；后续按 kernel 契约逐个补充专用生成器。
+# reshape/view 的目标 shape 必须与输入 numel 守恒。
+_RESHAPE_APIS = {
+    "paddle.reshape",
+    "paddle.Tensor.reshape",
+    "paddle.Tensor.view",
+}
+
+# split 的 sections 之和必须等于 split 轴长度。
+_SPLIT_APIS = {
+    "paddle.split",
+    "paddle.Tensor.split",
+}
+
+# 索引族：索引值必须落在被索引轴的范围里；清空 index 天然合法。
+_INDEX_SELECT_APIS = {
+    "paddle.index_select",
+}
+_GATHER_APIS = {
+    "paddle.gather",
+}
+_GATHER_ND_APIS = {
+    "paddle.gather_nd",
+}
+_TAKE_ALONG_APIS = {
+    "paddle.take_along_axis",
+}
+_PUT_ALONG_APIS = {
+    "paddle.put_along_axis",
+    "paddle.Tensor.put_along_axis",
+    "paddle.Tensor.put_along_axis_",
+}
+
+# 卷积：通道数、卷积核和空间尺寸都可能被 kernel 要求 >0，只清 batch。
+_CONV_APIS = {
+    "paddle.nn.functional.conv1d",
+    "paddle.nn.functional.conv2d",
+    "paddle.nn.functional.conv3d",
+    "paddle._C_ops.conv2d",
+}
+
+# 归一化：只清归一化维之前的前导（batch）维，归一化维必须与 Scale 一致。
+_RMS_NORM_APIS = {
+    "paddle.nn.functional.rms_norm",
+}
+_LAYER_NORM_APIS = {
+    "paddle.nn.functional.layer_norm",
+    "paddle._C_ops.layer_norm",
+}
+
+# embedding：num_embeddings 必须 >0，清空 ids 得到空输出。
+_EMBEDDING_APIS = {
+    "paddle.nn.functional.embedding",
+}
+
+# topk：k 必须 >=1 且不超过轴长；只清非 select 轴。
+_TOPK_APIS = {
+    "paddle.topk",
+    "paddle.Tensor.topk",
+}
+
+# expand/expand_as：目标维必须等于源维或源维为 1；同时把源维与目标维置 0 最稳。
+_EXPAND_APIS = {
+    "paddle.Tensor.expand",
+}
+_EXPAND_AS_APIS = {
+    "paddle.Tensor.expand_as",
+}
+
+# 归约：归约轴为 0 时无定义；只清非归约轴。
+_REDUCTION_APIS = {
+    "paddle.max",
+    "paddle.min",
+    "paddle.Tensor.max",
+    "paddle.Tensor.min",
+    "paddle.quantile",
+}
+
+# swiglu_grad 的 dz 与 x 除末维外形状一致，末维满足 x = 2 * dz。
+_SWIGLU_GRAD_APIS = {
+    "paddle._C_ops.swiglu_grad",
+}
+
+# getitem 的索引若是 Tensor，清空索引得到空结果（#747 已放行 0-size 索引）。
+_GETITEM_APIS = {
+    "paddle.Tensor.__getitem__",
+}
+
+# interpolate：只清 batch，通道/长度维不动。
+_INTERPOLATE_APIS = {
+    "paddle.nn.functional.interpolate",
+}
+
+# fused_linear_param_grad_add 的 x/dout 与 weight/dweight 形状分别耦合。
+_FUSED_LINEAR_GRAD_APIS = {
+    "paddle._C_ops.fused_linear_param_grad_add",
+}
+
+# repeat_interleave：只清非 axis 维，避免 repeats 与轴长不匹配。
+_REPEAT_INTERLEAVE_APIS = {
+    "paddle.repeat_interleave",
+}
+
+# scatter：只清非 axis 维，并同步 updates 的对应维。
+_SCATTER_APIS = {
+    "paddle.scatter",
+}
+
+# einsum：同一 label 的维度必须一致；按 label 在所有出现它的操作数上同步置 0。
+_EINSUM_APIS = {
+    "paddle.einsum",
+}
+
+# 真正无法安全推导或语料本身签名非法的 API：不生成 0-size 变体。
 _SKIP_ZERO_SIZE_APIS = {
-    "paddle.Tensor.__getitem__": "整型下标需按切片结果重算，0 长度轴必然越界",
     "paddle.Tensor.__nonzero__": "只接受单元素 Tensor",
     "paddle.Tensor.__setitem__": "value/index 需与目标切片形状耦合",
-    "paddle.Tensor.expand": "目标维需与源维相等或源维为 1",
-    "paddle.Tensor.expand_as": "目标张量维需与源维可扩张",
     "paddle.Tensor.item": "只接受单元素 Tensor",
-    "paddle.Tensor.max": "归约轴为 0 时无定义",
-    "paddle.Tensor.min": "归约轴为 0 时无定义",
-    "paddle.Tensor.reshape": "目标 shape 必须与输入 numel 守恒",
-    "paddle.Tensor.split": "sections 之和必须等于 split 轴长度",
-    "paddle.Tensor.view": "目标 shape 必须与输入 numel 守恒",
     "paddle._C_ops._run_custom_op": "自定义算子存在未建模的跨输入行数耦合",
-    "paddle._C_ops.fused_linear_param_grad_add": "x/dout/weight/dweight 形状耦合",
-    "paddle._C_ops.conv2d": "输入通道/卷积核尺寸必须 > 0",
-    "paddle._C_ops.layer_norm": "归一化维需与 Scale/Bias 同步",
-    "paddle._C_ops.matmul_grad": "K 维与 out_grad 行数耦合",
-    "paddle._C_ops.swiglu_grad": "dz 与 X 形状及末维减半关系耦合",
-    "paddle.addmm": "matmul K 维耦合",
-    "paddle.baddbmm": "batch 维与 matmul K 维耦合",
-    "paddle.compat.nn.functional.linear": "matmul K 维耦合",
-    "paddle.cumsum": "配置使用 torch 的 dim 关键字，签名非法",
-    "paddle.einsum": "同一 label 的维度必须一致",
-    "paddle.flip": "配置使用 torch 的 dims 关键字，签名非法",
+    "paddle.incubate.nn.functional.fused_act_dequant": "X 的行列数都要求 >0",
     "paddle.full": "device 序号可能超出可见卡数",
-    "paddle.gather": "源张量索引轴为 0 时索引域为空",
-    "paddle.gather_nd": "源张量索引轴为 0 时索引域为空",
-    "paddle.incubate.nn.functional.fused_act_dequant": "X 行数与 X_scale 行数耦合",
-    "paddle.index_select": "索引轴为 0 时非空 index 必然越界",
-    "paddle.matmul": "K 维与 batch 维耦合",
-    "paddle.max": "归约轴为 0 时无定义",
-    "paddle.min": "归约轴为 0 时无定义",
-    "paddle.nn.functional.conv1d": "输入通道/卷积核尺寸必须 > 0",
-    "paddle.nn.functional.conv2d": "输入通道/卷积核尺寸必须 > 0",
-    "paddle.nn.functional.embedding": "weight.num_embeddings 必须 > 0",
-    "paddle.nn.functional.interpolate": "通道/长度维不能为 0",
-    "paddle.nn.functional.linear": "matmul K 维耦合",
-    "paddle.nn.functional.rms_norm": "归一化维需与 Scale 同步",
-    "paddle.repeat_interleave": "repeats 与输入轴长度耦合",
-    "paddle.reshape": "目标 shape 必须与输入 numel 守恒",
-    "paddle.scatter": "indices 区间与 updates 首维需耦合",
-    "paddle.split": "sections 之和必须等于 split 轴长度",
-    "paddle.take_along_axis": "index 非 axis 维必须与 input 一致",
-    "paddle.topk": "k 不能超过轴长度",
-    "paddle.Tensor.put_along_axis_": "index/value 各维不能超过 self",
 }
 
 skipped_zero_size_apis = {}
+
+
+def _all_zero_variant(api_config):
+    """所有 Tensor 的全部维度置 0，得到 numel==0 的空 tensor。"""
+    work_api_config = copy.deepcopy(api_config)
+    for tensor in get_tensor_configs(work_api_config):
+        tensor.shape[:] = [0] * len(tensor.shape)
+    return str(work_api_config)
+
+
+def _leading_zero_variant(api_config):
+    """保留末维、清空其余前导维，覆盖空 batch 但特征维非空的路径。"""
+    work_api_config = copy.deepcopy(api_config)
+    for tensor in get_tensor_configs(work_api_config):
+        for axis in range(max(len(tensor.shape) - 1, 0)):
+            tensor.shape[axis] = 0
+    return str(work_api_config)
+
+
+def _find_stateful_axis(api_config, default=0, names=("axis", "dim")):
+    """按 kwarg → 位置参数的顺序定位 axis/dim。"""
+    for name in names:
+        value = api_config.kwargs.get(name)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    for value in api_config.args[1:]:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return default
+
+
+def _normalize_axis(axis, rank):
+    if not isinstance(axis, int) or isinstance(axis, bool):
+        return None
+    if not -rank <= axis < rank:
+        return None
+    return axis % rank
+
+
+def _find_list_arg(api_config, start=1):
+    """返回 (owner, key, value) 指向第一个 list/tuple 参数。"""
+    for index in range(start, len(api_config.args)):
+        value = api_config.args[index]
+        if isinstance(value, (list, tuple)):
+            return api_config.args, index, value
+    for key, value in api_config.kwargs.items():
+        if isinstance(value, (list, tuple)):
+            return api_config.kwargs, key, value
+    return None, None, None
 
 
 def _build_broadcast_variant(api_config, tensor_index, axis):
@@ -566,46 +807,78 @@ def _build_broadcast_variant(api_config, tensor_index, axis):
 
 
 def _broadcast_variants(api_config):
+    """按广播契约逐位置置 0，并补充整体/前导维为空。"""
     tensor_configs = get_tensor_configs(api_config)
     if len(tensor_configs) < 2:
         return
     for tensor_index, axis in _selected_positions(tensor_configs, frozenset()):
         yield _build_broadcast_variant(api_config, tensor_index, axis)
+    # 全部输入整体置 0：广播关系天然成立，覆盖 numel==0 的极端路径。
+    yield _all_zero_variant(api_config)
+    # 只保留末维：末维不变，广播关系不变，覆盖空 batch / 空序列。
+    if all(len(tensor.shape) >= 2 for tensor in tensor_configs):
+        yield _leading_zero_variant(api_config)
+
+
+# concat/stack/add_n 要求所有输入 dtype 一致，trace 的隐式提升需要在这里补平。
+def _unify_container_dtype(api_config):
+    """容器的所有输入 dtype 必须一致；trace 隐式提升造成的混用按首个 dtype 归一。"""
+    work_api_config = copy.deepcopy(api_config)
+    tensors = get_tensor_configs(work_api_config)
+    if len(tensors) < 2:
+        return work_api_config
+    # 首个 Tensor 的 dtype 作为容器基准，其余输入跟随。
+    dtype = tensors[0].dtype
+    if any(tensor.dtype != dtype for tensor in tensors):
+        for tensor in tensors:
+            tensor.dtype = dtype
+    return work_api_config
 
 
 def _same_shape_variants(api_config):
+    """同形状族所有输入同轴置 0，并补充空 tensor。"""
+    api_config = _unify_container_dtype(api_config)
     tensor_configs = get_tensor_configs(api_config)
     if len(tensor_configs) < 2:
         return
     rank = len(tensor_configs[0].shape)
     if any(len(tensor.shape) != rank for tensor in tensor_configs):
+        return
+    # 同形状族（stack/add_n/BCE）要求每个维度都一致；形状不一致的 base 本身非法。
+    if any(tuple(tensor.shape) != tuple(tensor_configs[0].shape) for tensor in tensor_configs):
         return
     for axis in range(rank):
         work_api_config = copy.deepcopy(api_config)
         for tensor in get_tensor_configs(work_api_config):
             tensor.shape[axis] = 0
         yield str(work_api_config)
+    yield _all_zero_variant(api_config)
+    if rank >= 2:
+        yield _leading_zero_variant(api_config)
+    if rank >= 3:
+        # 只保留某一维，覆盖 [N,0,0]/[0,N,0] 等多轴空组合（末维已由 leading 覆盖）。
+        for keep_axis in range(rank - 1):
+            work_api_config = copy.deepcopy(api_config)
+            for tensor in get_tensor_configs(work_api_config):
+                kept = tensor.shape[keep_axis]
+                tensor.shape[:] = [
+                    kept if dim == keep_axis else 0 for dim in range(len(tensor.shape))
+                ]
+            yield str(work_api_config)
 
 
 def _concat_variants(api_config):
+    """拼接轴可单边置 0，非拼接轴所有输入同步。"""
+    api_config = _unify_container_dtype(api_config)
     tensor_configs = get_tensor_configs(api_config)
     if len(tensor_configs) < 2:
         return
     rank = len(tensor_configs[0].shape)
     if any(len(tensor.shape) != rank for tensor in tensor_configs):
         return
-    axis = api_config.kwargs.get("axis")
-    if (
-        not isinstance(axis, int)
-        and len(api_config.args) > 1
-        and isinstance(api_config.args[1], int)
-    ):
-        axis = api_config.args[1]
-    if not isinstance(axis, int):
-        axis = 0
-    if not -rank <= axis < rank:
+    axis = _normalize_axis(_find_stateful_axis(api_config, names=("axis", "dim")), rank)
+    if axis is None:
         return
-    axis %= rank
     for tensor_index, dim in _selected_positions(tensor_configs, frozenset()):
         work_api_config = copy.deepcopy(api_config)
         work_tensors = get_tensor_configs(work_api_config)
@@ -616,6 +889,913 @@ def _concat_variants(api_config):
             for tensor in work_tensors:
                 tensor.shape[dim] = 0
         yield str(work_api_config)
+    # 所有输入在拼接轴同时置 0：输出拼接轴为 0。
+    work_api_config = copy.deepcopy(api_config)
+    for tensor in get_tensor_configs(work_api_config):
+        tensor.shape[axis] = 0
+    yield str(work_api_config)
+    # 所有输入清掉非拼接轴：拼接轴保留，非拼接维必须一致，一起置 0 合法。
+    if rank >= 2:
+        work_api_config = copy.deepcopy(api_config)
+        for tensor in get_tensor_configs(work_api_config):
+            for dim in range(rank):
+                if dim != axis:
+                    tensor.shape[dim] = 0
+        yield str(work_api_config)
+    yield _all_zero_variant(api_config)
+
+
+def _matmul_effective_axes(shape, transpose):
+    """返回矩阵有效形状里两个轴的下标：非转置 (row, col)，转置 (col, row)。"""
+    if transpose:
+        return len(shape) - 1, len(shape) - 2
+    return len(shape) - 2, len(shape) - 1
+
+
+def _matmul_batch_axis(rank, from_right):
+    """右对齐 batch 维：from_right=0 表示倒数第一个 batch 维。"""
+    index = rank - 2 - 1 - from_right
+    return index if index >= 0 else None
+
+
+def _matmul_flags(api_config, positional_start):
+    """读取 transpose_x / transpose_y（kwarg 优先，否则位置 bool）。"""
+    transpose_x = api_config.kwargs.get("transpose_x", False)
+    transpose_y = api_config.kwargs.get("transpose_y", False)
+    if not isinstance(transpose_x, bool):
+        transpose_x = False
+    if not isinstance(transpose_y, bool):
+        transpose_y = False
+    bools = [value for value in api_config.args[positional_start:] if isinstance(value, bool)]
+    if len(bools) >= 1:
+        transpose_x = bools[0]
+    if len(bools) >= 2:
+        transpose_y = bools[1]
+    return transpose_x, transpose_y
+
+
+def _matmul_variants(api_config):
+    """matmul：K/batch 双侧同步，M/N 单边缩。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 2:
+        return
+    x, y = tensor_configs[0], tensor_configs[1]
+    if len(x.shape) < 2 or len(y.shape) < 2:
+        return
+    transpose_x, transpose_y = _matmul_flags(api_config, 2)
+    x_row, x_col = _matmul_effective_axes(x.shape, transpose_x)
+    y_row, y_col = _matmul_effective_axes(y.shape, transpose_y)
+    # K 维必须双侧同步：x 的 col 与 y 的 row。
+    max_batch = max(len(x.shape) - 2, len(y.shape) - 2)
+    for from_right in range(max_batch):
+        work_api_config = copy.deepcopy(api_config)
+        work_x, work_y = get_tensor_configs(work_api_config)[:2]
+        x_axis = _matmul_batch_axis(len(work_x.shape), from_right)
+        y_axis = _matmul_batch_axis(len(work_y.shape), from_right)
+        if x_axis is not None:
+            work_x.shape[x_axis] = 0
+        if y_axis is not None:
+            work_y.shape[y_axis] = 0
+        yield str(work_api_config)
+    # 单边缩 M / N：输出对应维为 0，合法。
+    work_api_config = copy.deepcopy(api_config)
+    get_tensor_configs(work_api_config)[0].shape[x_row] = 0
+    yield str(work_api_config)
+    work_api_config = copy.deepcopy(api_config)
+    get_tensor_configs(work_api_config)[1].shape[y_col] = 0
+    yield str(work_api_config)
+    # K 双侧置 0：输出形状不变，得到全 0 结果。
+    work_api_config = copy.deepcopy(api_config)
+    work_x, work_y = get_tensor_configs(work_api_config)[:2]
+    work_x.shape[x_col] = 0
+    work_y.shape[y_row] = 0
+    yield str(work_api_config)
+    yield _all_zero_variant(api_config)
+
+
+def _linear_variants(api_config, torch_convention):
+    """linear：batch/N/K 三个方向的安全置 0。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 2:
+        return
+    x, weight = tensor_configs[0], tensor_configs[1]
+    if len(x.shape) < 2 or len(weight.shape) != 2:
+        return
+    # paddle.linear 的 weight 是 [in, out]；compat 版沿用 torch 的 [out, in]。
+    if torch_convention:
+        out_axis, in_axis = 0, 1
+    else:
+        out_axis, in_axis = 1, 0
+    out_size = weight.shape[out_axis]
+    # 前导 batch 维置 0。
+    for axis in range(len(x.shape) - 1):
+        work_api_config = copy.deepcopy(api_config)
+        get_tensor_configs(work_api_config)[0].shape[axis] = 0
+        yield str(work_api_config)
+    if len(x.shape) - 1 >= 1:
+        work_api_config = copy.deepcopy(api_config)
+        work_x = get_tensor_configs(work_api_config)[0]
+        for axis in range(len(work_x.shape) - 1):
+            work_x.shape[axis] = 0
+        yield str(work_api_config)
+    # 输出特征维置 0：weight 与 bias 的 out 维同步。
+    work_api_config = copy.deepcopy(api_config)
+    work_tensors = get_tensor_configs(work_api_config)
+    work_tensors[1].shape[out_axis] = 0
+    if len(work_tensors) > 2:
+        bias = work_tensors[2]
+        if len(bias.shape) >= 1 and bias.shape[0] == out_size:
+            bias.shape[0] = 0
+    yield str(work_api_config)
+    # 合同维 K 双侧置 0：输出形状不变。
+    work_api_config = copy.deepcopy(api_config)
+    work_tensors = get_tensor_configs(work_api_config)
+    work_tensors[0].shape[-1] = 0
+    work_tensors[1].shape[in_axis] = 0
+    yield str(work_api_config)
+    yield _all_zero_variant(api_config)
+
+
+def _addmm_variants(api_config):
+    """addmm：K 双侧，M/N 与 input 同步。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 3:
+        return
+    input_tensor, x, y = tensor_configs[0], tensor_configs[1], tensor_configs[2]
+    if len(x.shape) != 2 or len(y.shape) != 2:
+        return
+    # K 双侧置 0 不改变输出形状，input 无需同步，任何 rank 都安全。
+    work_api_config = copy.deepcopy(api_config)
+    work_x, work_y = get_tensor_configs(work_api_config)[1:3]
+    work_x.shape[1] = 0
+    work_y.shape[0] = 0
+    yield str(work_api_config)
+    if len(input_tensor.shape) != 2:
+        return
+    # M 置 0：input 行与 x 行同步。
+    work_api_config = copy.deepcopy(api_config)
+    work_tensors = get_tensor_configs(work_api_config)
+    work_tensors[0].shape[0] = 0
+    work_tensors[1].shape[0] = 0
+    yield str(work_api_config)
+    # N 置 0：input 列与 y 列同步。
+    work_api_config = copy.deepcopy(api_config)
+    work_tensors = get_tensor_configs(work_api_config)
+    work_tensors[0].shape[1] = 0
+    work_tensors[2].shape[1] = 0
+    yield str(work_api_config)
+    yield _all_zero_variant(api_config)
+
+
+def _baddbmm_variants(api_config):
+    """baddbmm：batch/M/N/K 与 input 同步。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 3:
+        return
+    input_tensor, x, y = tensor_configs[0], tensor_configs[1], tensor_configs[2]
+    if min(len(input_tensor.shape), len(x.shape), len(y.shape)) < 2:
+        return
+    # batch 维三者同步置 0。
+    max_batch = min(len(input_tensor.shape), len(x.shape), len(y.shape)) - 2
+    for from_right in range(max_batch):
+        work_api_config = copy.deepcopy(api_config)
+        work_tensors = get_tensor_configs(work_api_config)[:3]
+        for tensor in work_tensors:
+            axis = _matmul_batch_axis(len(tensor.shape), from_right)
+            if axis is not None:
+                tensor.shape[axis] = 0
+        yield str(work_api_config)
+    # M：input 与 x 的行同步。
+    work_api_config = copy.deepcopy(api_config)
+    work_tensors = get_tensor_configs(work_api_config)[:3]
+    work_tensors[0].shape[-2] = 0
+    work_tensors[1].shape[-2] = 0
+    yield str(work_api_config)
+    # N：input 与 y 的列同步。
+    work_api_config = copy.deepcopy(api_config)
+    work_tensors = get_tensor_configs(work_api_config)[:3]
+    work_tensors[0].shape[-1] = 0
+    work_tensors[2].shape[-1] = 0
+    yield str(work_api_config)
+    # K：x 列与 y 行同步。
+    work_api_config = copy.deepcopy(api_config)
+    work_tensors = get_tensor_configs(work_api_config)[:3]
+    work_tensors[1].shape[-1] = 0
+    work_tensors[2].shape[-2] = 0
+    yield str(work_api_config)
+    yield _all_zero_variant(api_config)
+
+
+def _matmul_grad_variants(api_config):
+    """matmul_grad：K/batch 同步，M/N 与 out_grad 同步。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 3:
+        return
+    x, y, out_grad = tensor_configs[0], tensor_configs[1], tensor_configs[2]
+    if min(len(x.shape), len(y.shape), len(out_grad.shape)) < 2:
+        return
+    transpose_x, transpose_y = _matmul_flags(api_config, 3)
+    if transpose_x or transpose_y:
+        # 转置时 M/N 落在不同轴上，推导复杂，暂不生成避免误伤。
+        return
+    # batch 维三者同步置 0。
+    max_batch = max(len(x.shape), len(y.shape), len(out_grad.shape)) - 2
+    for from_right in range(max_batch):
+        work_api_config = copy.deepcopy(api_config)
+        work_tensors = get_tensor_configs(work_api_config)[:3]
+        for tensor in work_tensors:
+            axis = _matmul_batch_axis(len(tensor.shape), from_right)
+            if axis is not None:
+                tensor.shape[axis] = 0
+        yield str(work_api_config)
+    # M：x 行与 out_grad 行同步。
+    work_api_config = copy.deepcopy(api_config)
+    work_tensors = get_tensor_configs(work_api_config)[:3]
+    work_tensors[0].shape[-2] = 0
+    work_tensors[2].shape[-2] = 0
+    yield str(work_api_config)
+    # N：y 列与 out_grad 列同步。
+    work_api_config = copy.deepcopy(api_config)
+    work_tensors = get_tensor_configs(work_api_config)[:3]
+    work_tensors[1].shape[-1] = 0
+    work_tensors[2].shape[-1] = 0
+    yield str(work_api_config)
+    # K：x 列与 y 行同步。
+    work_api_config = copy.deepcopy(api_config)
+    work_tensors = get_tensor_configs(work_api_config)[:3]
+    work_tensors[0].shape[-1] = 0
+    work_tensors[1].shape[-2] = 0
+    yield str(work_api_config)
+    yield _all_zero_variant(api_config)
+
+
+def _find_reshape_target(api_config):
+    """定位 reshape/view 的目标 shape：返回 (owner, key, is_list)。"""
+    for index in range(1, len(api_config.args)):
+        if isinstance(api_config.args[index], (list, tuple)):
+            return api_config.args, index, True
+    for key in ("shape", "size"):
+        if isinstance(api_config.kwargs.get(key), (list, tuple)):
+            return api_config.kwargs, key, True
+    # Tensor.view(x, -1, 13696) 的 shape 是若干位置 int。
+    positions = [
+        index
+        for index in range(1, len(api_config.args))
+        if isinstance(api_config.args[index], int) and not isinstance(api_config.args[index], bool)
+    ]
+    if positions and positions[0] == 1 and len(positions) == len(api_config.args) - 1:
+        return api_config.args, positions, False
+    return None, None, None
+
+
+def _reshape_variants(api_config):
+    """reshape/view：输入与目标 numel 同时归零。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if not tensor_configs:
+        return
+    owner, key, is_list = _find_reshape_target(api_config)
+    if owner is None:
+        return
+    target = list(owner[key]) if is_list else [api_config.args[index] for index in key]
+    if not target:
+        return
+    has_infer = -1 in target
+
+    def build(input_axes, mode):
+        work_api_config = copy.deepcopy(api_config)
+        work_tensor = get_tensor_configs(work_api_config)[0]
+        for axis in input_axes:
+            work_tensor.shape[axis] = 0
+        work_owner, work_key, work_is_list = _find_reshape_target(work_api_config)
+        if work_is_list:
+            new_target = list(work_owner[work_key])
+            if mode == "first":
+                new_target[0] = 0
+            elif mode == "last" and len(new_target) > 1:
+                new_target[-1] = 0
+            work_owner[work_key] = new_target
+        else:
+            positions = list(work_key)
+            if mode == "first":
+                work_owner[positions[0]] = 0
+            elif mode == "last" and len(positions) > 1:
+                work_owner[positions[-1]] = 0
+        return str(work_api_config)
+
+    for axis in range(len(tensor_configs[0].shape)):
+        if has_infer:
+            yield build([axis], "keep")
+        else:
+            yield build([axis], "first")
+            if len(target) > 1:
+                yield build([axis], "last")
+    all_axes = list(range(len(tensor_configs[0].shape)))
+    if has_infer:
+        yield build(all_axes, "keep")
+    else:
+        yield build(all_axes, "first")
+
+
+def _find_split_sections(api_config):
+    """返回 (owner, key, is_list)。"""
+    for index in range(1, len(api_config.args)):
+        value = api_config.args[index]
+        if isinstance(value, (list, tuple)):
+            return api_config.args, index, True
+        if isinstance(value, int) and not isinstance(value, bool):
+            return api_config.args, index, False
+    value = api_config.kwargs.get("num_or_sections")
+    if isinstance(value, (list, tuple)):
+        return api_config.kwargs, "num_or_sections", True
+    if isinstance(value, int) and not isinstance(value, bool):
+        return api_config.kwargs, "num_or_sections", False
+    return None, None, None
+
+
+def _split_variants(api_config):
+    """split：非 split 轴直接置 0，split 轴同步 sections。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if not tensor_configs:
+        return
+    x = tensor_configs[0]
+    rank = len(x.shape)
+    # split 的第 2 个位置参数是 sections，不能当成 axis；axis 只认 kwarg 或第 3 个位置参数。
+    axis = api_config.kwargs.get("axis")
+    if not isinstance(axis, int) and len(api_config.args) > 2:
+        candidate = api_config.args[2]
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            axis = candidate
+    if not isinstance(axis, int) or isinstance(axis, bool):
+        axis = 0
+    axis = _normalize_axis(axis, rank)
+    if axis is None:
+        return
+    # 非 split 轴直接置 0：输出张量在该维为 0，sections 约束不受影响。
+    for dim in range(rank):
+        if dim == axis:
+            continue
+        work_api_config = copy.deepcopy(api_config)
+        get_tensor_configs(work_api_config)[0].shape[dim] = 0
+        yield str(work_api_config)
+    # split 轴置 0：list 段需要同步全 0，int 段天然整除 0。
+    owner, key, is_list = _find_split_sections(api_config)
+    if owner is None:
+        return
+    work_api_config = copy.deepcopy(api_config)
+    get_tensor_configs(work_api_config)[0].shape[axis] = 0
+    if is_list:
+        work_owner, work_key, _ = _find_split_sections(work_api_config)
+        if work_owner is not None:
+            work_owner[work_key] = [0] * len(work_owner[work_key])
+    yield str(work_api_config)
+
+
+def _gather_variants(api_config):
+    """gather：清空 index，保持被索引轴非空。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 2:
+        return
+    index = tensor_configs[1]
+    # 清空 index 的任意一维都得到空结果，索引域保持非空。
+    for axis in range(len(index.shape)):
+        work_api_config = copy.deepcopy(api_config)
+        get_tensor_configs(work_api_config)[1].shape[axis] = 0
+        yield str(work_api_config)
+    work_api_config = copy.deepcopy(api_config)
+    get_tensor_configs(work_api_config)[1].shape[:] = [0] * len(index.shape)
+    yield str(work_api_config)
+
+
+def _gather_nd_variants(api_config):
+    """gather_nd：只清 index 前导维。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 2:
+        return
+    index = tensor_configs[1]
+    # 只清 index 的前导维；最后一维是坐标宽度，清 0 会导致坐标非法。
+    for axis in range(max(len(index.shape) - 1, 0)):
+        work_api_config = copy.deepcopy(api_config)
+        get_tensor_configs(work_api_config)[1].shape[axis] = 0
+        yield str(work_api_config)
+
+
+def _index_select_variants(api_config):
+    """index_select：清空 index 或清源的非索引轴。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 2:
+        return
+    x, index = tensor_configs[0], tensor_configs[1]
+    rank = len(x.shape)
+    axis = _normalize_axis(_find_stateful_axis(api_config), rank)
+    if axis is None:
+        return
+    # 清空 index：非空源轴 + 空索引合法。
+    if len(index.shape) >= 1:
+        work_api_config = copy.deepcopy(api_config)
+        get_tensor_configs(work_api_config)[1].shape[0] = 0
+        yield str(work_api_config)
+    # 清源的非 index 轴：索引只约束 axis，其它维为 0 合法。
+    for dim in range(rank):
+        if dim == axis:
+            continue
+        work_api_config = copy.deepcopy(api_config)
+        get_tensor_configs(work_api_config)[0].shape[dim] = 0
+        yield str(work_api_config)
+
+
+def _take_along_axis_variants(api_config):
+    """take_along_axis：非 axis 维在 input/index 同步。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 2:
+        return
+    x, index = tensor_configs[0], tensor_configs[1]
+    rank = len(x.shape)
+    axis = _normalize_axis(_find_stateful_axis(api_config), rank)
+    if axis is None:
+        return
+    # index 与 input 的非 axis 维必须一致，同步置 0。
+    for dim in range(rank):
+        if dim == axis:
+            continue
+        work_api_config = copy.deepcopy(api_config)
+        work_tensors = get_tensor_configs(work_api_config)
+        work_tensors[0].shape[dim] = 0
+        if dim < len(work_tensors[1].shape):
+            work_tensors[1].shape[dim] = 0
+        yield str(work_api_config)
+
+
+def _put_along_axis_variants(api_config):
+    """put_along_axis：非 axis 维在 index/value 同步。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 3:
+        return
+    index, value = tensor_configs[1], tensor_configs[2]
+    rank = len(index.shape)
+    axis = _normalize_axis(_find_stateful_axis(api_config), rank)
+    if axis is None:
+        return
+    # index/value 同形状，非 axis 维同步置 0；self 不动，索引域保持非空。
+    for dim in range(rank):
+        if dim == axis:
+            continue
+        work_api_config = copy.deepcopy(api_config)
+        work_tensors = get_tensor_configs(work_api_config)
+        work_tensors[1].shape[dim] = 0
+        if dim < len(work_tensors[2].shape):
+            work_tensors[2].shape[dim] = 0
+        yield str(work_api_config)
+
+
+def _conv_variants(api_config):
+    """卷积只清 batch，通道/卷积核保持 >0。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if not tensor_configs:
+        return
+    x = tensor_configs[0]
+    if len(x.shape) < 3:
+        return
+    # 只清 batch；通道、卷积核与空间尺寸保持 >0。
+    work_api_config = copy.deepcopy(api_config)
+    get_tensor_configs(work_api_config)[0].shape[0] = 0
+    yield str(work_api_config)
+
+
+def _rms_norm_variants(api_config):
+    """rms_norm 只清归一化维之前的前导维。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if not tensor_configs:
+        return
+    x = tensor_configs[0]
+    _owner, _key, normalized_shape = _find_list_arg(api_config, start=1)
+    if not isinstance(normalized_shape, (list, tuple)):
+        return
+    leading = len(x.shape) - len(normalized_shape)
+    if leading <= 0:
+        return
+    for axis in range(leading):
+        work_api_config = copy.deepcopy(api_config)
+        get_tensor_configs(work_api_config)[0].shape[axis] = 0
+        yield str(work_api_config)
+    work_api_config = copy.deepcopy(api_config)
+    work_x = get_tensor_configs(work_api_config)[0]
+    for axis in range(leading):
+        work_x.shape[axis] = 0
+    yield str(work_api_config)
+
+
+def _layer_norm_variants(api_config):
+    """layer_norm 只清归一化维之前的前导维。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 2:
+        return
+    x, scale = tensor_configs[0], tensor_configs[1]
+    leading = len(x.shape) - len(scale.shape)
+    if leading <= 0:
+        return
+    for axis in range(leading):
+        work_api_config = copy.deepcopy(api_config)
+        get_tensor_configs(work_api_config)[0].shape[axis] = 0
+        yield str(work_api_config)
+    work_api_config = copy.deepcopy(api_config)
+    work_x = get_tensor_configs(work_api_config)[0]
+    for axis in range(leading):
+        work_x.shape[axis] = 0
+    yield str(work_api_config)
+
+
+def _embedding_variants(api_config):
+    """embedding 清空 ids，weight.num_embeddings 不变。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if not tensor_configs:
+        return
+    ids = tensor_configs[0]
+    for axis in range(len(ids.shape)):
+        work_api_config = copy.deepcopy(api_config)
+        get_tensor_configs(work_api_config)[0].shape[axis] = 0
+        yield str(work_api_config)
+    work_api_config = copy.deepcopy(api_config)
+    get_tensor_configs(work_api_config)[0].shape[:] = [0] * len(ids.shape)
+    yield str(work_api_config)
+
+
+def _topk_variants(api_config):
+    """topk 只清非 select 轴。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if not tensor_configs:
+        return
+    x = tensor_configs[0]
+    rank = len(x.shape)
+    if rank <= 1:
+        return
+    # topk 的位置参数是 (x, k, axis)；k 在前，不能复用通用的“首个 int 即 axis”。
+    axis = api_config.kwargs.get("axis")
+    if not isinstance(axis, int) and len(api_config.args) > 2:
+        candidate = api_config.args[2]
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            axis = candidate
+    if not isinstance(axis, int) or isinstance(axis, bool):
+        axis = -1
+    axis = _normalize_axis(axis, rank)
+    if axis is None:
+        return
+    for dim in range(rank):
+        if dim == axis:
+            continue
+        work_api_config = copy.deepcopy(api_config)
+        get_tensor_configs(work_api_config)[0].shape[dim] = 0
+        yield str(work_api_config)
+    work_api_config = copy.deepcopy(api_config)
+    work_x = get_tensor_configs(work_api_config)[0]
+    for dim in range(rank):
+        if dim != axis:
+            work_x.shape[dim] = 0
+    yield str(work_api_config)
+
+
+def _expand_variants(api_config):
+    """expand 目标维与源对齐维同时置 0。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if not tensor_configs:
+        return
+    x = tensor_configs[0]
+    owner, key, target = _find_list_arg(api_config, start=1)
+    if not isinstance(target, (list, tuple)):
+        return
+    target = list(target)
+    x_rank = len(x.shape)
+    target_rank = len(target)
+    if target_rank < x_rank:
+        return
+    # 目标维与源对齐维同时置 0：源维为 0 或 1 时扩张合法。
+    for position in range(target_rank):
+        work_api_config = copy.deepcopy(api_config)
+        work_owner, work_key, work_target = _find_list_arg(work_api_config, start=1)
+        new_target = list(work_target)
+        new_target[position] = 0
+        work_owner[work_key] = new_target
+        aligned = position - (target_rank - x_rank)
+        if aligned >= 0:
+            get_tensor_configs(work_api_config)[0].shape[aligned] = 0
+        yield str(work_api_config)
+
+
+def _expand_as_variants(api_config):
+    """expand_as 目标张量与源对齐维同时置 0。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 2:
+        return
+    x, target = tensor_configs[0], tensor_configs[1]
+    x_rank, target_rank = len(x.shape), len(target.shape)
+    if target_rank < x_rank:
+        return
+    # 目标张量与源张量对齐维同时置 0。
+    for position in range(target_rank):
+        work_api_config = copy.deepcopy(api_config)
+        work_x, work_target = get_tensor_configs(work_api_config)[:2]
+        work_target.shape[position] = 0
+        aligned = position - (target_rank - x_rank)
+        if aligned >= 0:
+            work_x.shape[aligned] = 0
+        yield str(work_api_config)
+
+
+def _reduction_variants(api_config):
+    """归约只清非归约轴。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if not tensor_configs:
+        return
+    x = tensor_configs[0]
+    rank = len(x.shape)
+    axis = api_config.kwargs.get("axis")
+    if not isinstance(axis, int) and len(api_config.args) > 1:
+        candidate = api_config.args[1]
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            axis = candidate
+    if not isinstance(axis, int) or isinstance(axis, bool):
+        # axis 缺省表示全归约，空归约无定义，直接跳过。
+        return
+    axis = _normalize_axis(axis, rank)
+    if axis is None:
+        return
+    # 只清非归约轴：归约轴必须非空。
+    for dim in range(rank):
+        if dim == axis:
+            continue
+        work_api_config = copy.deepcopy(api_config)
+        get_tensor_configs(work_api_config)[0].shape[dim] = 0
+        yield str(work_api_config)
+    work_api_config = copy.deepcopy(api_config)
+    work_x = get_tensor_configs(work_api_config)[0]
+    for dim in range(rank):
+        if dim != axis:
+            work_x.shape[dim] = 0
+    yield str(work_api_config)
+
+
+def _swiglu_grad_variants(api_config):
+    """swiglu_grad 的 dz 与 x 同轴置 0。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) != 2:
+        return
+    x, dz = tensor_configs[0], tensor_configs[1]
+    if len(x.shape) != len(dz.shape) or not x.shape:
+        return
+    # dz 与 x 除末维外同形状：同一轴一起置 0；末维同时置 0 也满足 x=2*dz。
+    for axis in range(len(x.shape)):
+        work_api_config = copy.deepcopy(api_config)
+        work_x, work_dz = get_tensor_configs(work_api_config)[:2]
+        work_x.shape[axis] = 0
+        work_dz.shape[axis] = 0
+        yield str(work_api_config)
+    yield _all_zero_variant(api_config)
+
+
+def _getitem_variants(api_config):
+    """getitem 清空 Tensor 索引（TensorConfig）。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 2:
+        return
+    index = tensor_configs[1]
+    for axis in range(len(index.shape)):
+        work_api_config = copy.deepcopy(api_config)
+        get_tensor_configs(work_api_config)[1].shape[axis] = 0
+        yield str(work_api_config)
+    work_api_config = copy.deepcopy(api_config)
+    get_tensor_configs(work_api_config)[1].shape[:] = [0] * len(index.shape)
+    yield str(work_api_config)
+
+
+def _interpolate_variants(api_config):
+    """interpolate 只清 batch。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if not tensor_configs:
+        return
+    x = tensor_configs[0]
+    if len(x.shape) < 3:
+        return
+    # 只清 batch，通道/长度维保持 >0。
+    work_api_config = copy.deepcopy(api_config)
+    get_tensor_configs(work_api_config)[0].shape[0] = 0
+    yield str(work_api_config)
+
+
+def _fused_linear_grad_variants(api_config):
+    """fused_linear_grad 只清 M 维：K=0 会 SIGFPE，N=0 会触发 CUBLAS 错误。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 3:
+        return
+    x, dout, weight = tensor_configs[0], tensor_configs[1], tensor_configs[2]
+    if len(x.shape) != 2 or len(dout.shape) != 2 or len(weight.shape) != 2:
+        return
+    # 契约：x[M,K]、dout[M,N]、weight[K,N]。实测仅 M=0 被 kernel 接受：
+    # K=0 触发 SIGFPE，N=0 触发 CUBLAS error(7)，因此只发 M 维空 batch。
+    work_api_config = copy.deepcopy(api_config)
+    work_tensors = get_tensor_configs(work_api_config)
+    work_tensors[0].shape[0] = 0
+    work_tensors[1].shape[0] = 0
+    yield str(work_api_config)
+
+
+def _repeat_interleave_variants(api_config):
+    """repeat_interleave 只清非 axis 维。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if not tensor_configs:
+        return
+    x = tensor_configs[0]
+    rank = len(x.shape)
+    if rank <= 1:
+        return
+    axis = _normalize_axis(_find_stateful_axis(api_config, default=0), rank)
+    if axis is None:
+        return
+    # 只清非 axis 维，repeats 与轴长的耦合不破坏。
+    for dim in range(rank):
+        if dim == axis:
+            continue
+        work_api_config = copy.deepcopy(api_config)
+        get_tensor_configs(work_api_config)[0].shape[dim] = 0
+        yield str(work_api_config)
+
+
+def _scatter_variants(api_config):
+    """scatter 非 axis 维在 x/updates 同步。"""
+    tensor_configs = get_tensor_configs(api_config)
+    if len(tensor_configs) < 3:
+        return
+    x, updates = tensor_configs[0], tensor_configs[2]
+    rank = len(x.shape)
+    axis = _normalize_axis(_find_stateful_axis(api_config, default=0), rank)
+    if axis is None:
+        return
+    if len(updates.shape) != rank:
+        return
+    # 非 axis 维在 x 与 updates 上同步置 0；被索引轴保持非空。
+    for dim in range(rank):
+        if dim == axis:
+            continue
+        work_api_config = copy.deepcopy(api_config)
+        work_tensors = get_tensor_configs(work_api_config)
+        work_tensors[0].shape[dim] = 0
+        work_tensors[2].shape[dim] = 0
+        yield str(work_api_config)
+
+
+def _einsum_sub_axes(subscript, rank):
+    """把 einsum 单个操作数的下标映射为 {label: axis}；忽略 ... 展开的维。"""
+    result = {}
+    if "..." not in subscript:
+        for axis, label in enumerate(subscript):
+            if label.isalpha():
+                result[label] = axis
+        return result
+    prefix, suffix = subscript.split("...")
+    for axis, label in enumerate(prefix):
+        if label.isalpha():
+            result[label] = axis
+    lead = rank - len(prefix) - len(suffix)
+    for offset, label in enumerate(suffix):
+        if label.isalpha():
+            result[label] = lead + len(prefix) + offset
+    return result
+
+
+def _einsum_variants(api_config):
+    """einsum 按 label 在所有出现它的操作数上置 0。"""
+    eq = api_config.args[0] if api_config.args and isinstance(api_config.args[0], str) else None
+    if eq is None:
+        eq = api_config.kwargs.get("equation")
+    if not isinstance(eq, str):
+        return
+    left = eq.split("->")[0]
+    subscripts = left.split(",")
+    tensor_configs = get_tensor_configs(api_config)
+    if len(subscripts) != len(tensor_configs):
+        return
+    # label -> [(操作数下标, axis)]；同一 label 必须在所有出现它的操作数上同步置 0。
+    label_axes = {}
+    for operand_index, (subscript, tensor) in enumerate(zip(subscripts, tensor_configs)):
+        for label, axis in _einsum_sub_axes(subscript.strip(), len(tensor.shape)).items():
+            label_axes.setdefault(label, []).append((operand_index, axis))
+    for positions in label_axes.values():
+        work_api_config = copy.deepcopy(api_config)
+        work_tensors = get_tensor_configs(work_api_config)
+        for operand_index, axis in positions:
+            work_tensors[operand_index].shape[axis] = 0
+        yield str(work_api_config)
+
+
+# 创建算子：无 Tensor 输入，但 0-size shape 能覆盖分配/初始化 kernel 的空输入路径。
+_SHAPE_CREATION_APIS = {
+    "paddle.empty",
+    "paddle.zeros",
+    "paddle.ones",
+    "paddle.full",
+    "paddle._C_ops.uniform",
+    "paddle._C_ops.gaussian",
+}
+_ARANGE_APIS = {
+    "paddle.arange",
+}
+_EYE_APIS = {
+    "paddle.eye",
+}
+_CREATION_APIS = _SHAPE_CREATION_APIS | _ARANGE_APIS | _EYE_APIS
+
+
+def _find_shape_positions(api_config):
+    """返回 (owner, key, is_list) 指向创建算子的 shape 参数。"""
+    for index, value in enumerate(api_config.args):
+        if (
+            isinstance(value, (list, tuple))
+            and value
+            and all(isinstance(dim, int) and not isinstance(dim, bool) for dim in value)
+        ):
+            return api_config.args, index, True
+    positions = [
+        index
+        for index, value in enumerate(api_config.args)
+        if isinstance(value, int) and not isinstance(value, bool)
+    ]
+    if positions and positions == list(range(len(positions))):
+        return api_config.args, positions, False
+    return None, None, None
+
+
+def _shape_creation_variants(api_config):
+    """empty/zeros/ones/full/uniform/gaussian：逐维置 0，并补整体置 0。"""
+    owner, key, is_list = _find_shape_positions(api_config)
+    if owner is None:
+        return
+    shape = list(owner[key]) if is_list else [owner[index] for index in key]
+    if not shape:
+        return
+    # 逐维置 0 覆盖单维空；整体置 0 覆盖 numel==0 的分配路径。
+    for axis in range(len(shape)):
+        work_api_config = copy.deepcopy(api_config)
+        work_owner, work_key, work_is_list = _find_shape_positions(work_api_config)
+        if work_is_list:
+            new_shape = list(work_owner[work_key])
+            new_shape[axis] = 0
+            work_owner[work_key] = new_shape
+        else:
+            work_owner[work_key[axis]] = 0
+        yield str(work_api_config)
+    work_api_config = copy.deepcopy(api_config)
+    work_owner, work_key, work_is_list = _find_shape_positions(work_api_config)
+    if work_is_list:
+        work_owner[work_key] = [0] * len(work_owner[work_key])
+    else:
+        for index in work_key:
+            work_owner[index] = 0
+    yield str(work_api_config)
+
+
+def _arange_variants(api_config):
+    """arange：把 end 收到 start，得到空区间。"""
+    # start==end 不依赖 shape 参数，直接得到 0 长度的一维 Tensor。
+    args = api_config.args
+    if (
+        len(args) >= 2
+        and isinstance(args[0], int)
+        and not isinstance(args[0], bool)
+        and isinstance(args[1], int)
+        and not isinstance(args[1], bool)
+    ):
+        work_api_config = copy.deepcopy(api_config)
+        work_api_config.args[1] = work_api_config.args[0]
+        yield str(work_api_config)
+    elif len(args) == 1 and isinstance(args[0], int) and not isinstance(args[0], bool):
+        work_api_config = copy.deepcopy(api_config)
+        work_api_config.args[0] = 0
+        yield str(work_api_config)
+
+
+def _eye_variants(api_config):
+    """eye：num_rows/num_columns 同时置 0。"""
+    # 行列同时清零，覆盖空二维矩阵的初始化 kernel。
+    args = api_config.args
+    if not args or not isinstance(args[0], int) or isinstance(args[0], bool):
+        return
+    work_api_config = copy.deepcopy(api_config)
+    work_api_config.args[0] = 0
+    if (
+        len(work_api_config.args) > 1
+        and isinstance(work_api_config.args[1], int)
+        and not isinstance(work_api_config.args[1], bool)
+    ):
+        work_api_config.args[1] = 0
+    yield str(work_api_config)
+
+
+def _creation_variants(api_config):
+    """按 API 分派创建算子的 0-size 生成器。"""
+    if api_config.api_name in _SHAPE_CREATION_APIS:
+        yield from _shape_creation_variants(api_config)
+    elif api_config.api_name in _ARANGE_APIS:
+        yield from _arange_variants(api_config)
+    elif api_config.api_name in _EYE_APIS:
+        yield from _eye_variants(api_config)
 
 
 _COUPLED_API_SPECS.update(
@@ -623,16 +1803,50 @@ _COUPLED_API_SPECS.update(
         **dict.fromkeys(_BROADCAST_APIS, _broadcast_variants),
         **dict.fromkeys(_SAME_SHAPE_APIS, _same_shape_variants),
         **dict.fromkeys(_CONCAT_APIS, _concat_variants),
+        **dict.fromkeys(_SPLIT_APIS, _split_variants),
+        **dict.fromkeys(_INDEX_SELECT_APIS, _index_select_variants),
+        **dict.fromkeys(_GATHER_APIS, _gather_variants),
+        **dict.fromkeys(_GATHER_ND_APIS, _gather_nd_variants),
+        **dict.fromkeys(_TAKE_ALONG_APIS, _take_along_axis_variants),
+        **dict.fromkeys(_PUT_ALONG_APIS, _put_along_axis_variants),
+        **dict.fromkeys(_CONV_APIS, _conv_variants),
+        **dict.fromkeys(_RMS_NORM_APIS, _rms_norm_variants),
+        **dict.fromkeys(_LAYER_NORM_APIS, _layer_norm_variants),
+        **dict.fromkeys(_EMBEDDING_APIS, _embedding_variants),
+        **dict.fromkeys(_TOPK_APIS, _topk_variants),
+        **dict.fromkeys(_EXPAND_APIS, _expand_variants),
+        **dict.fromkeys(_EXPAND_AS_APIS, _expand_as_variants),
+        **dict.fromkeys(_REDUCTION_APIS, _reduction_variants),
+        **dict.fromkeys(_SWIGLU_GRAD_APIS, _swiglu_grad_variants),
+        **dict.fromkeys(_GETITEM_APIS, _getitem_variants),
+        **dict.fromkeys(_INTERPOLATE_APIS, _interpolate_variants),
+        **dict.fromkeys(_FUSED_LINEAR_GRAD_APIS, _fused_linear_grad_variants),
+        **dict.fromkeys(_REPEAT_INTERLEAVE_APIS, _repeat_interleave_variants),
+        **dict.fromkeys(_SCATTER_APIS, _scatter_variants),
+        **dict.fromkeys(_EINSUM_APIS, _einsum_variants),
+        **dict.fromkeys(["paddle.matmul"], _matmul_variants),
+        **dict.fromkeys(["paddle.addmm"], _addmm_variants),
+        **dict.fromkeys(["paddle.baddbmm"], _baddbmm_variants),
+        **dict.fromkeys(["paddle._C_ops.matmul_grad"], _matmul_grad_variants),
+        **dict.fromkeys(
+            ["paddle.nn.functional.linear"],
+            lambda config: _linear_variants(config, torch_convention=False),
+        ),
+        **dict.fromkeys(
+            ["paddle.compat.nn.functional.linear"],
+            lambda config: _linear_variants(config, torch_convention=True),
+        ),
+        **dict.fromkeys(_RESHAPE_APIS, _reshape_variants),
     }
 )
 
 
 def to_0_size_config(api_config):
-    # 同一 API/结构最多保留少量重复样本，这是原有稳定性探测协议。
+    # 同一 API/shape/dtype 最多保留少量重复样本，这是原有稳定性探测协议。
     if api_config.api_name not in apis_map:
         apis_map[api_config.api_name] = {}
 
-    key = config_key(api_config)
+    key = zero_size_key(api_config)
 
     if key not in apis_map[api_config.api_name]:
         apis_map[api_config.api_name][key] = 1
@@ -644,16 +1858,36 @@ def to_0_size_config(api_config):
 
     tensor_configs = get_tensor_configs(api_config)
 
+    # 创建算子没有 Tensor 输入，必须在 len==0 提前返回之前处理。
+    # 按 shape 参数单独生成空 tensor 变体。
+    if api_config.api_name in _CREATION_APIS:
+        seen = set()
+        for variant in _creation_variants(api_config):
+            if variant in seen:
+                continue
+            seen.add(variant)
+            yield variant
+        return
+
     if len(tensor_configs) == 0:
         return []
 
-    shape_len = len(tensor_configs[0].shape)
-    shape_equal = True
-    for tensor_config in tensor_configs:
-        if is_0_size_tensor(tensor_config) or is_0D_tensor(tensor_config):
-            return []
-        if shape_len != len(tensor_config.shape):
-            shape_equal = False
+    if any(is_0_size_tensor(tensor_config) for tensor_config in tensor_configs):
+        return []
+    # 0-D 标量单独记录，避免整条配置被丢弃。
+    zero_d_indices = frozenset(
+        index for index, tensor_config in enumerate(tensor_configs) if is_0D_tensor(tensor_config)
+    )
+    # 0-D 标量没有可置 0 的维：全是标量时无变体；否则跳过标量，其余 Tensor 正常生成。
+    non_scalar = [
+        tensor_config
+        for index, tensor_config in enumerate(tensor_configs)
+        if index not in zero_d_indices
+    ]
+    if not non_scalar:
+        return []
+    shape_len = len(non_scalar[0].shape)
+    shape_equal = all(len(tensor_config.shape) == shape_len for tensor_config in non_scalar)
 
     # 无安全耦合规则的 API 暂不产出 0-size 变体，避免制造必然非法的配置。
     if api_config.api_name in _SKIP_ZERO_SIZE_APIS:
@@ -662,10 +1896,15 @@ def to_0_size_config(api_config):
         )
         return
 
-    # moe_permute/unpermute 的 token 维与非 Tensor 参数耦合，交由专用生成器；其它 API 不受影响。
+    # 已知跨输入契约的 API 交由专用生成器；同一配置内先去重，避免轴线重叠产生重复样本。
     coupled_variants = _COUPLED_API_SPECS.get(api_config.api_name)
     if coupled_variants is not None:
-        yield from coupled_variants(api_config)
+        seen = set()
+        for variant in coupled_variants(api_config):
+            if variant in seen:
+                continue
+            seen.add(variant)
+            yield variant
         return
 
     # 正常路径复用 parser 的规范格式，保证与历史输出兼容。
@@ -695,17 +1934,27 @@ def to_0_size_config(api_config):
         folded_apis[api_config.api_name] = folded_apis.get(api_config.api_name, 0) + 1
 
     spans = _find_tensor_shape_spans(canonical_config)
-    yield from _position_variants(
+    seen = set()
+    for variant in _position_variants(
         api_config,
         tensor_configs,
         canonical_config,
         spans,
         shape_equal,
         collapsed,
-    )
+        zero_d_indices,
+    ):
+        if variant in seen:
+            continue
+        seen.add(variant)
+        yield variant
 
     for container in oversized:
-        yield from _length_sampled_variants(api_config, container, spec)
+        for variant in _length_sampled_variants(api_config, container, spec):
+            if variant in seen:
+                continue
+            seen.add(variant)
+            yield variant
 
 
 apis_map = {}
@@ -795,6 +2044,29 @@ def config_key(api_config):
     for key, value in api_config.kwargs.items():
         result = result + key + "=" + dump_item_str(value) + ", "
 
+    return result
+
+
+# rank-only 键会把不同 shape/dtype 折叠成同一结构，0size 覆盖会被上限误删。
+def _shape_aware_item(item):
+    """0size 去重键：Tensor 保留 shape/dtype，避免只按 rank 折叠导致覆盖丢失。"""
+    if isinstance(item, TensorConfig):
+        return "Tensor(" + ",".join(str(dim) for dim in item.shape) + f",{item.dtype})"
+    if isinstance(item, list):
+        return "list[" + ",".join(_shape_aware_item(sub) for sub in item) + "]"
+    if isinstance(item, tuple):
+        return "tuple(" + ",".join(_shape_aware_item(sub) for sub in item) + ")"
+    return dump_item_str(item)
+
+
+def zero_size_key(api_config):
+    """按 shape/dtype 生成 0size 去重键；与 big tensor 的 rank-only 键隔离。"""
+    # 只服务 0size，避免改变 big tensor 既有的 rank-only 去重行为。
+    result = ""
+    for arg in api_config.args:
+        result = result + _shape_aware_item(arg) + ", "
+    for key, value in api_config.kwargs.items():
+        result = result + key + "=" + _shape_aware_item(value) + ", "
     return result
 
 
@@ -925,6 +2197,19 @@ def to_big_tensor_config(api_config):
     return result
 
 
+def is_zero_size_variant(config_text):
+    """判断变体是否真的含空输入：创建算子空 shape，或任一 Tensor 含 0 维。"""
+    try:
+        api_config = APIConfig(config_text)
+    except Exception:
+        # 解析失败时保留，交给后续流程报明确的解析错误。
+        return True
+    if api_config.api_name in _CREATION_APIS:
+        return True
+    # 普通算子只认 Tensor 的 0 维；创建算子的空 shape 已在上方放行。
+    return any(0 in tensor.shape for tensor in get_tensor_configs(api_config))
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="将 API 配置转换为 0-size tensor 变体，用于边界测试。",
@@ -937,6 +2222,11 @@ def parse_args():
         "--output",
         default="api_config_0_size.txt",
         help="输出文件路径（默认：当前目录下 api_config_0_size.txt）",
+    )
+    parser.add_argument(
+        "--strict-zero-dim",
+        action="store_true",
+        help="只保留真正含空输入的变体（创建算子空 shape 或 Tensor 含 0 维）",
     )
     return parser.parse_args()
 
@@ -960,6 +2250,8 @@ if __name__ == "__main__":
             for api_config in tqdm(iter_api_configs(input_file)):
                 # 逐个变体进入有限大小的块集合，避免累计完整输出。
                 for variant in to_0_size_config(api_config):
+                    if args.strict_zero_dim and not is_zero_size_variant(variant):
+                        continue
                     if variant in chunk_lines:
                         continue
                     chunk_lines.add(variant)

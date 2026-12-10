@@ -3513,6 +3513,12 @@ class GatherNdRule(BaseRule):
         core = """
 class _func:
     def func(self,x,index):
+        if index.numel() == 0:
+            # 空 index 时 torch.stack 会报错；按 gather_nd 语义直接返回空结果。
+            k = int(index.shape[-1]) if index.dim() >= 1 else 0
+            out_shape = tuple(index.shape[:-1]) + tuple(x.shape[k:])
+            return torch.empty(out_shape, dtype=x.dtype, device=x.device)
+        # 非空 index 时按坐标逐层窄化，再对第一维 stack。
         if index.dim() == 1:
             temp = x
             for i in range(index.numel()):
