@@ -3514,9 +3514,15 @@ class GatherNdRule(BaseRule):
 class _func:
     def func(self,x,index):
         if index.numel() == 0:
-            # 空 index 时 torch.stack 会报错；按 gather_nd 语义直接返回空结果。
+            # 空 index 时 torch.stack 会报错；按 gather_nd 语义返回 x 在
+            # index 前缀维度上的广播结果。不能返回未初始化的 torch.empty，
+            # 否则会把随机显存当成期望值，误报 50% 精度 diff。
             k = int(index.shape[-1]) if index.dim() >= 1 else 0
-            out_shape = tuple(index.shape[:-1]) + tuple(x.shape[k:])
+            prefix = tuple(index.shape[:-1])
+            out_shape = prefix + tuple(x.shape[k:])
+            if k == 0:
+                reshape = (1,) * len(prefix) + tuple(x.shape)
+                return x.reshape(reshape).expand(out_shape)
             return torch.empty(out_shape, dtype=x.dtype, device=x.device)
         # 非空 index 时按坐标逐层窄化，再对第一维 stack。
         if index.dim() == 1:

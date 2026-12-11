@@ -1266,16 +1266,40 @@ def _gather_variants(api_config):
     yield str(work_api_config)
 
 
+def _gather_nd_output_numel(x_config, index_config):
+    """估算 gather_nd 输出元素数：index.shape[:-1] + x.shape[index_depth:]。"""
+    index_shape = index_config.shape or []
+    depth = index_shape[-1] if index_shape else 0
+    numel = 1
+    for dim in index_shape[:-1]:
+        numel *= dim
+    for dim in (x_config.shape or [])[depth:]:
+        numel *= dim
+    return numel
+
+
+# 输出超过该元素数的 0size 变体不生成：bf16 下 2^31 元素已是数 GiB，
+# 而 index 坐标宽度(depth)为 0 时输出会膨胀到 index.shape[:-1] + x.shape。
+_GATHER_ND_MAX_OUTPUT_NUMEL = 1 << 31
+
+
 def _gather_nd_variants(api_config):
     """gather_nd：只清 index 前导维。"""
     tensor_configs = get_tensor_configs(api_config)
     if len(tensor_configs) < 2:
         return
-    index = tensor_configs[1]
+    x_config, index = tensor_configs[0], tensor_configs[1]
+    # 最后一维是坐标宽度；为 0 时 kernel 会把所有 x 维拼进输出，直接放大到
+    # 不可分配（实测 index=[1,1024,7,0] 需 896GiB），不要生成这种变体。
+    if index.shape and index.shape[-1] == 0:
+        return
     # 只清 index 的前导维；最后一维是坐标宽度，清 0 会导致坐标非法。
     for axis in range(max(len(index.shape) - 1, 0)):
         work_api_config = copy.deepcopy(api_config)
         get_tensor_configs(work_api_config)[1].shape[axis] = 0
+        work_tensors = get_tensor_configs(work_api_config)
+        if _gather_nd_output_numel(work_tensors[0], work_tensors[1]) > _GATHER_ND_MAX_OUTPUT_NUMEL:
+            continue
         yield str(work_api_config)
 
 

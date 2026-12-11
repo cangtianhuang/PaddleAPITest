@@ -2486,6 +2486,10 @@ def generate_topk_inputs(rule: InputRuleContext):
         max_k_value = 1
         if x_config is not None and x_config.shape:
             max_k_value = x_config.shape[axis] if len(x_config.shape) > 0 else 1
+        # 空约简轴上不存在合法的 k（topk 要求 1<=k<=dim）；直接跳过该 case，
+        # 避免生成 k>0 的非法配置。注意 randint(1, 1) 在部分后端会退化成 1。
+        if max_k_value <= 0:
+            raise ValueError("paddle.topk cannot generate k when the reduction axis is empty")
         if not input_binding.shape:
             return rule.ops.asarray(rule.ops.randint(1, max_k_value + 1), dtype=input_binding.dtype)
         return rule.ops.cast(
